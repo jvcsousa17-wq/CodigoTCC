@@ -1,0 +1,507 @@
+%% TesteRaj.m
+%
+% Motor de indução trifásico com rotor gaiola:
+% M = 3 fases do estator
+% N = 36 barras/ranhuras do rotor
+% 415 V, 50 Hz, 4 polos
+%
+% A simulação é executada até 20 s para permitir uma janela longa
+% no cálculo das correntes RMS dos circuitos do rotor.
+clear;
+clc;
+close all;
+
+
+pasta_figuras = 'figuras_raj'; 
+if ~exist(pasta_figuras,'dir')
+    mkdir(pasta_figuras);
+end
+
+
+%  1. Parâmetros gerais do motor Raj
+
+P.M = 3;                   % número de fases do estator
+P.N = 36;                  % número de barras/ranhuras do rotor
+P.Ns_slots = 28;           % número de ranhuras do estator
+P.Nr_slots = 36;           % número de ranhuras do rotor
+P.p = 2;                   % número de pares de polos
+                           % 4 polos em 50 Hz -> ns = 1500 rpm
+P.f = 50;                  % frequência da rede [Hz]
+P.we = 2*pi*P.f;           % frequência angular elétrica [rad/s]
+P.ns_rpm = 60*P.f/P.p;     % velocidade síncrona mecânica [rpm]
+P.ws_rad = 2*pi*P.ns_rpm/60;
+P.Vll = 415;               % tensão linha-linha RMS [V]
+P.Vfase = P.Vll/sqrt(3);   % tensão fase-neutro RMS [V]
+P.Vpico = sqrt(2)*P.Vfase; % tensão de fase de pico [V]
+P.I_ref = 4.6;             % corrente nominal de referência [A]
+P.n_ref = 1500;            % velocidade de referência [rpm]
+P.w_ref = 2*pi*P.n_ref/60; % velocidade angular de referência [rad/s]
+P.J = 0.02;                % momento de inércia [kg.m^2]
+% Coeficiente de atrito viscoso
+P.B = 0;                   % [N.m.s/rad]
+% Carga mecânica de 50%
+P.Tcarga_nom = 3.5;        % torque de carga [N.m]
+% Instante de aplicação da carga
+P.t_carga = 1.5;           % [s]
+
+%  2. Parâmetros do circuito equivalente do motor Raj
+
+P.R1 = 3.14;               % resistência do estator [ohm]
+P.R2 = 2.28;               % resistência do rotor referida [ohm]
+P.X1 = 5.39;               % reatância de dispersão do estator [ohm]
+P.X2 = 3.59;               % reatância de dispersão do rotor [ohm]
+P.Xm = 95.38;              % reatância magnetizante [ohm]
+
+% Conversão das reatâncias em indutâncias
+P.Lsigma_s = P.X1/P.we;
+P.Lsigma_r = P.X2/P.we;
+P.Lm       = P.Xm/P.we;
+
+
+%  3. Conversão para os parâmetros matriciais
+
+P.m1 = 2*P.Lm/P.M;
+P.m2 = 2*P.Lm/P.N;
+P.m0 = 2*P.Lm/sqrt(P.M*P.N);
+% Fatores de ajuste
+P.k_m1 = 1.0;
+P.k_m2 = 1.0;
+P.k_m0 = 1.0;
+P.m1 = P.k_m1*P.m1;
+P.m2 = P.k_m2*P.m2;
+P.m0 = P.k_m0*P.m0;
+
+
+%  4. Matriz de resistências
+
+Rs_vec = P.R1*ones(P.M,1);
+Rr_vec = P.R2*ones(P.N,1);
+
+
+% Escolha do caso
+
+% false = motor saudável
+% true  = motor com barra/circuito defeituoso
+P.barra_quebrada = true;
+
+% Circuito escolhido 
+P.indice_barra_defeito = 18;
+
+% Fator de aumento de resistência
+P.fator_defeito = 200;
+
+if P.barra_quebrada
+    Rr_vec(P.indice_barra_defeito) = ...
+        P.fator_defeito*Rr_vec(P.indice_barra_defeito);
+end
+P.R = diag([Rs_vec; Rr_vec]);
+
+fprintf('\n===== VERIFICACAO DO CASO =====\n');
+fprintf('Motor Raj\n');
+fprintf('Barra quebrada ativada? %d\n',P.barra_quebrada);
+fprintf('Indice da barra defeituosa = %d\n',P.indice_barra_defeito);
+fprintf('Fator de defeito = %.1f\n',P.fator_defeito);
+fprintf('Resistencia normal do circuito rotorico = %.4f ohm\n',P.R2);
+fprintf('Resistencia do circuito %d = %.4f ohm\n', ...
+        P.indice_barra_defeito, ...
+        Rr_vec(P.indice_barra_defeito));
+fprintf('================================\n\n');
+
+
+%  5. Condições iniciais
+
+n_estados_eletricos = P.M + P.N;
+i0 = zeros(n_estados_eletricos,1);
+w0 = 0;
+theta0 = 0;
+x0 = [i0; w0; theta0];
+
+
+%  6. Simulação
+
+t_ini = 0;
+t_fim = 20.0;
+opts = odeset( ...
+    'RelTol',1e-5, ...
+    'AbsTol',1e-7, ...
+    'MaxStep',1e-3);
+[t,x] = ode15s( ...
+    @(t,x) motor_ode(t,x,P), ...
+    [t_ini t_fim], ...
+    x0, ...
+    opts);
+
+%  7. Pós-processamento
+
+I = x(:,1:n_estados_eletricos);
+Is = I(:,1:P.M);
+Ir = I(:,P.M+1:end);
+wm = x(:,end-1);             % velocidade mecânica [rad/s]
+theta = x(:,end);            % posição elétrica [rad]
+n_rpm = wm*60/(2*pi);        % velocidade mecânica [rpm]
+Te = zeros(length(t),1);
+TL = zeros(length(t),1);
+for kk = 1:length(t)
+    [~,dL_dtheta] = build_L_matrix(theta(kk),P);
+    ik = I(kk,:).';
+    Te(kk) = 0.5*P.p*(ik.'*dL_dtheta*ik);
+    TL(kk) = load_torque(t(kk),P);
+end
+IA = Is(:,1);
+IB = Is(:,2);
+IC = Is(:,3);
+
+
+%  8. Janelas para análise
+
+idx_sem_carga = t >= 1.0 & t < 1.4;
+idx_regime = t >= 10.0;
+idx_zoom = t >= 10.0 & t <= 10.3;
+idx_partida = t >= 0.05 & t <= 0.5;
+
+
+%  9. Métricas do estator e do motor
+
+IA_rms_sem_carga = rms(IA(idx_sem_carga));
+IB_rms_sem_carga = rms(IB(idx_sem_carga));
+IC_rms_sem_carga = rms(IC(idx_sem_carga));
+IA_rms_regime = rms(IA(idx_regime));
+IB_rms_regime = rms(IB(idx_regime));
+IC_rms_regime = rms(IC(idx_regime));
+I_partida_pico = max(abs(IA(t <= 0.5)));
+IA_rms_partida = rms(IA(idx_partida));
+multiplicidade_partida = IA_rms_partida/IA_rms_regime;
+n_medio_sem_carga = mean(n_rpm(idx_sem_carga));
+n_medio_regime = mean(n_rpm(idx_regime));
+n_final = n_rpm(end);
+wm_medio_sem_carga = mean(wm(idx_sem_carga));
+wm_medio_regime = mean(wm(idx_regime));
+Te_medio_regime = mean(Te(idx_regime));
+s_final = (P.ns_rpm - n_final)/P.ns_rpm;
+s_medio = (P.ns_rpm - n_medio_regime)/P.ns_rpm;
+
+%  10. Correntes RMS dos circuitos do rotor
+
+Ir_rms = zeros(P.N,1);
+for k = 1:P.N
+    Ir_rms(k) = rms(Ir(idx_regime,k));
+end
+
+%  11. Resultados no console
+
+fprintf('\n================ RESULTADOS DA SIMULACAO ================\n');
+fprintf('CASO: Motor Raj\n');
+fprintf('Torque eletromagnetico medio em regime = %.3f N.m\n', Te_medio_regime);
+fprintf('==========================================================\n\n');
+
+
+%  12. Identificação do caso para os gráficosA
+
+if P.barra_quebrada
+    nome_caso = sprintf('Motor Raj - circuito %d com fator %.0f', P.indice_barra_defeito, P.fator_defeito);
+    prefixo_arq = 'raj_falha';
+else
+    nome_caso = 'Motor Raj saudavel';
+    prefixo_arq = 'raj_saudavel';
+end
+
+
+%  13. Correntes do estator 
+
+figure('Name','Correntes do estator','Color','w');
+plot(t,IA,'LineWidth',1.0); hold on;
+plot(t,IB,'LineWidth',1.0); plot(t,IC,'LineWidth',1.0);
+grid on; xlabel('Tempo [s]'); ylabel('Corrente [A]');
+title(['Correntes estatoricas - ',nome_caso]);
+legend('i_A','i_B','i_C','Location','best');
+xlim([0 3]);
+
+
+%  14. Torque eletromagnético
+
+figure('Name','Torque eletromagnetico','Color','w');
+plot(t,Te,'LineWidth',1.2); hold on;
+plot(t,TL,'--','LineWidth',1.2);
+grid on; xlabel('Tempo [s]'); ylabel('Torque [N.m]');
+title(['Torque eletromagnetico e torque de carga - ',nome_caso]);
+legend('T_e','T_L','Location','best');
+xlim([0 3]);
+salvar_figura(sprintf('%s_torque', prefixo_arq), pasta_figuras);
+
+
+%  15. Velocidade mecânica em rpm
+
+figure('Name','Velocidade em rpm','Color','w');
+plot(t,n_rpm,'LineWidth',1.2); hold on;
+yline(P.ns_rpm,'--','1500 rpm sincronica','LineWidth',1.0);
+grid on; xlabel('Tempo [s]'); ylabel('Velocidade [rpm]');
+title(['Velocidade mecanica do rotor - ',nome_caso]);
+legend('Velocidade simulada','Velocidade sincronica','Location','best');
+xlim([0 3]);
+salvar_figura(sprintf('%s_velocidade_rpm', prefixo_arq), pasta_figuras);
+
+
+%  16. Velocidade mecânica em rad/s
+
+figure('Name','Velocidade em rad por segundo','Color','w');
+plot(t,wm,'LineWidth',1.2); hold on;
+yline(P.ws_rad,'--','157,08 rad/s sincronica','LineWidth',1.0);
+grid on; xlabel('Tempo [s]'); ylabel('Velocidade angular [rad/s]');
+title(['Velocidade angular do rotor - ',nome_caso]);
+legend('Velocidade simulada','Velocidade sincronica','Location','best');
+xlim([0 3]);
+salvar_figura(sprintf('%s_velocidade_rad_s', prefixo_arq), pasta_figuras);
+
+
+%  17. Correntes estatóricas - zoom 
+
+figure('Name','Correntes - zoom estabilizado','Color','w');
+plot(t(idx_zoom),IA(idx_zoom),'LineWidth',1.1); hold on;
+plot(t(idx_zoom),IB(idx_zoom),'LineWidth',1.1);
+plot(t(idx_zoom),IC(idx_zoom),'LineWidth',1.1);
+grid on; xlabel('Tempo [s]'); ylabel('Corrente [A]');
+
+% Cálculo do valor de pico 
+I_pico = max(abs(IA(idx_zoom))); 
+
+title(['Correntes estatoricas estabilizadas - ',nome_caso]);
+
+legend({['i_A (Pico: ', num2str(I_pico, '%.2f'), ' A)'], 'i_B', 'i_C'}, ...
+       'Location', 'best');
+
+salvar_figura(sprintf('%s_correntes_estator_zoom', prefixo_arq), pasta_figuras);
+
+%  18. Hodógrafo da corrente do estator
+rhoS = 2*pi/P.M;
+Ispace_s = zeros(length(t),1);
+for kk = 1:length(t)
+    soma = 0;
+    for m = 1:P.M
+        soma = soma + Is(kk,m)*exp(1j*rhoS*(m-1));
+    end
+    Ispace_s(kk) = soma;
+end
+figure('Name','Hodografo da corrente estatorica','Color','w');
+plot(real(Ispace_s(idx_zoom)), imag(Ispace_s(idx_zoom)), 'LineWidth',1.2);
+grid on; axis equal;
+xlabel('Real(I_s)'); ylabel('Imag(I_s)');
+title(['Hodografo da corrente estatorica - ',nome_caso]);
+salvar_figura(sprintf('%s_hodografo', prefixo_arq), pasta_figuras);
+
+
+%  19. Distribuição RMS das correntes do rotor 
+
+figure('Name','Correntes RMS do rotor','Color','w');
+bar(1:P.N,Ir_rms);
+grid on;
+xlabel('Numero da barra/circuito do rotor'); ylabel('Corrente RMS [A]');
+title(['Distribuicao das correntes RMS no rotor - ',nome_caso]);
+if P.barra_quebrada
+    hold on;
+    xline(P.indice_barra_defeito,'--','Barra defeituosa','LabelOrientation','horizontal','LabelVerticalAlignment','bottom');
+    nome_arq_rms = 'raj_falha_rotor_rms';
+else
+    nome_arq_rms = 'raj_saudavel_rotor_rms';
+end
+salvar_figura(nome_arq_rms, pasta_figuras);
+
+
+%  20. Correntes de circuitos selecionados do rotor 
+
+figure('Name','Correntes selecionadas do rotor','Color','w');
+barra_def = P.indice_barra_defeito;
+circuito_comparacao = 27;
+plot(t,Ir(:,1),'LineWidth',1.0); hold on;
+plot(t,Ir(:,barra_def),'LineWidth',1.3);
+plot(t,Ir(:,circuito_comparacao),'LineWidth',1.0);
+grid on; xlabel('Tempo [s]'); ylabel('Corrente do circuito do rotor [A]');
+if P.barra_quebrada
+    title(['Circuito defeituoso comparado com outros - ',nome_caso]);
+    legend('Circuito 1',['Circuito defeituoso ',num2str(barra_def)],['Circuito ',num2str(circuito_comparacao)],'Location','best');
+    nome_arq_correntes = 'raj_falha_correntes_comparadas';
+else
+    title('Correntes de circuitos do rotor - Motor Raj saudavel');
+    legend('Circuito 1',['Circuito ',num2str(barra_def)],['Circuito ',num2str(circuito_comparacao)],'Location','best');
+    nome_arq_correntes = 'raj_saudavel_correntes_comparadas';
+end
+xlim([0 3]);
+salvar_figura(nome_arq_correntes, pasta_figuras);
+
+
+%  21. FFT / MCSA da corrente estatórica 
+
+Fs_fft = 5000;      % frequência de reamostragem para a FFT [Hz]
+t1_fft = 10.0;      % início da janela de análise [s]
+t2_fft = 20.0;      % fim da janela de análise [s]
+
+[f_fft, IA_dB] = fft_regime_corrente(t, IA, t1_fft, t2_fft, Fs_fft, P.f);
+
+f_menos = P.f*(1 - 2*s_medio);
+f_mais  = P.f*(1 + 2*s_medio);
+
+largura_busca = 1.0;   
+[f_pico_menos, mag_pico_menos] = localizar_pico_mCSA(f_fft, IA_dB, f_menos, largura_busca);
+[f_pico_mais, mag_pico_mais] = localizar_pico_mCSA(f_fft, IA_dB, f_mais, largura_busca);
+
+figure('Name','FFT MCSA - Corrente iA','Color','w');
+idx_plot_fft = f_fft >= 40 & f_fft <= 60;
+plot(f_fft(idx_plot_fft), IA_dB(idx_plot_fft), 'LineWidth', 1.2);
+grid on; hold on;
+xlabel('Frequencia [Hz]'); ylabel('Magnitude normalizada [dB]');
+
+legenda_itens = {'FFT i_A', 'Fundamental'};
+xline(P.f, ':', '50 Hz', 'LineWidth', 1.2);
+
+if P.barra_quebrada
+    title('MCSA/FFT da corrente i_A - Motor Raj com falha');
+    nome_arq_fft = 'FFT_Falha';
+    
+    xline(f_menos,'--', ['f_- = ',num2str(f_menos,'%.2f'),' Hz'], 'LineWidth',1.2);
+    xline(f_mais, '--', ['f_+ = ',num2str(f_mais,'%.2f'),' Hz'], 'LineWidth',1.2);
+    plot(f_pico_menos, mag_pico_menos, 'o', 'MarkerSize', 7, 'LineWidth', 1.4);
+    plot(f_pico_mais, mag_pico_mais, 'o', 'MarkerSize', 7, 'LineWidth', 1.4);
+    
+    legenda_itens = [legenda_itens, {'f_- teorica', 'f_+ teorica', 'Pico proximo de f_-', 'Pico proximo de f_+'}];
+else
+    title('MCSA/FFT da corrente i_A - Motor Raj saudavel');
+    nome_arq_fft = 'FFT_SemFalha';
+end
+
+legend(legenda_itens, 'Location', 'best');
+ylim([-100 5]);
+salvar_figura(nome_arq_fft, pasta_figuras);
+
+%  22. (Formato Artigo - Raj)
+
+figure('Name','Motor Raj','Color','w');
+
+subplot(2,2,1);
+plot(t,IA,'LineWidth',0.8); hold on;
+plot(t,IB,'LineWidth',0.8); plot(t,IC,'LineWidth',0.8);
+grid on; xlabel('t [s]'); ylabel('I_s [A]'); title('(a) Correntes do estator');
+xlim([0 3]);
+
+subplot(2,2,2);
+plot(t,Te,'LineWidth',1.2); hold on;
+plot(t,TL,'--','LineWidth',1.0);
+grid on; xlabel('t [s]');
+ylabel('T_e, T_L [N.m]'); title('(b) Torque'); legend('T_e','T_L','Location','best'); xlim([0 3]);
+
+subplot(2,2,3);
+circuitos_plot = 1:P.N;
+plot(t,Ir(:,circuitos_plot),'LineWidth',0.7);
+grid on; xlabel('t [s]'); ylabel('I_r [A]'); title('(c) Correntes do rotor'); xlim([0 3]);
+
+subplot(2,2,4);
+plot(t,wm,'LineWidth',1.2);
+grid on;
+xlabel('t [s]'); ylabel('\omega [rad/s]'); title('(d) Velocidade angular'); xlim([0 3]);
+
+sgtitle(['Motor Raj - Resultados Globais (', nome_caso, ')']);
+
+if P.barra_quebrada
+    nome_arq_2x2 = 'raj_falha_resultado_2x2';
+else
+    nome_arq_2x2 = 'raj_saudavel_resultado_2x2';
+end
+salvar_figura(nome_arq_2x2, pasta_figuras);
+
+%  FUNÇÕES LOCAIS
+
+function dx = motor_ode(t,x,P)
+    n_ele = P.M + P.N;
+    i = x(1:n_ele);
+    wm = x(n_ele+1);
+    theta = x(n_ele+2);
+    u = supply_voltage(t,P);
+    [L,dL_dtheta] = build_L_matrix(theta,P);
+    dtheta_dt = P.p*wm;
+    di = L \ (u - P.R*i - dL_dtheta*dtheta_dt*i);
+    Te = 0.5*P.p*(i.'*dL_dtheta*i);
+    TL = load_torque(t,P);
+    dwm = (Te - TL - P.B*wm)/P.J;
+    dtheta = dtheta_dt;
+    dx = [di; dwm; dtheta];
+end
+function u = supply_voltage(t,P)
+    u = zeros(P.M + P.N,1);
+    rhoS = 2*pi/P.M;
+    for m = 1:P.M
+        u(m) = P.Vpico*sin(P.we*t - rhoS*(m-1));
+    end
+end
+function [L,dL_dtheta] = build_L_matrix(theta,P)
+    M = P.M; N = P.N;
+    rhoS = 2*pi/M; rhoR_mec = 2*pi/N; rhoR = P.p*rhoR_mec;
+    LSS = zeros(M,M);
+    for j = 1:M
+        for k = 1:M
+            delta = double(j == k);
+            LSS(j,k) = P.Lsigma_s*delta + P.m1*cos(rhoS*(k-j));
+        end
+    end
+    LRR = zeros(N,N);
+    for j = 1:N
+        for k = 1:N
+            delta = double(j == k);
+            LRR(j,k) = P.Lsigma_r*delta + P.m2*cos(rhoR*(k-j));
+        end
+    end
+    MSR = zeros(M,N); dMSR = zeros(M,N);
+    for m = 1:M
+        for n = 1:N
+            ang = theta - rhoS*(m-1) + rhoR*(n-1);
+            MSR(m,n) = P.m0*cos(ang);
+            dMSR(m,n) = -P.m0*sin(ang);
+        end
+    end
+    L = [LSS, MSR; MSR.', LRR];
+    dL_dtheta = [zeros(M,M), dMSR; dMSR.', zeros(N,N)];
+end
+function TL = load_torque(t,P)
+    if t < P.t_carga
+        TL = 0;
+    else
+        TL = P.Tcarga_nom;
+    end
+end
+function [f,A_dB] = fft_regime_corrente(t,ia,t1,t2,Fs,f_ref)
+    t = t(:); ia = ia(:);
+    idx = t >= t1 & t <= t2;
+    t_recorte = t(idx); ia_recorte = ia(idx);
+    if length(t_recorte) < 10
+        error('Poucos pontos na janela da FFT.');
+    end
+    [t_recorte, idx_unico] = unique(t_recorte, 'stable');
+    ia_recorte = ia_recorte(idx_unico);
+    ia_recorte = ia_recorte - mean(ia_recorte);
+    t_uniforme = (t1:1/Fs:t2).';
+    ia_uniforme = interp1(t_recorte, ia_recorte, t_uniforme, 'pchip');
+    N = length(ia_uniforme); n = (0:N-1).';
+    janela = 0.5*(1 - cos(2*pi*n/(N-1)));
+    sinal_janelado = ia_uniforme.*janela;
+    Y = fft(sinal_janelado);
+    A = 2*abs(Y(1:floor(N/2)+1))/sum(janela);
+    f = (0:floor(N/2)).'*(Fs/N);
+    [~,idx_ref] = min(abs(f - f_ref));
+    A_dB = 20*log10(A/(A(idx_ref) + eps) + eps);
+end
+function [f_pico,mag_pico] = localizar_pico_mCSA(f,A_dB,f_alvo,largura)
+    idx = f >= (f_alvo - largura) & f <= (f_alvo + largura);
+    f_busca = f(idx); A_busca = A_dB(idx);
+    [mag_pico,idx_max] = max(A_busca);
+    f_pico = f_busca(idx_max);
+end
+function salvar_figura(nome_arquivo,pasta_figuras)
+    if ~exist(pasta_figuras,'dir')
+        mkdir(pasta_figuras);
+    end
+    set(gcf,'Color','w');
+    try set(gcf,'Renderer','painters'); catch, end
+    caminho_pdf = fullfile(pasta_figuras,[nome_arquivo,'.pdf']);
+    caminho_png = fullfile(pasta_figuras,[nome_arquivo,'.png']);
+    exportgraphics(gcf,caminho_pdf,'ContentType','vector');
+    exportgraphics(gcf,caminho_png,'Resolution',600);
+    fprintf('Figura salva: %s\n',caminho_pdf);
+    fprintf('Figura salva: %s\n',caminho_png);
+end
